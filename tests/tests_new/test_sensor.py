@@ -8,10 +8,14 @@ from typing import get_args
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from homeassistant.components.sensor import SensorDeviceClass
+from homeassistant.components.sensor import (
+    SensorDeviceClass,
+    SensorStateClass,
+)
 from homeassistant.const import (
     PERCENTAGE,
     EntityCategory,
+    UnitOfEnergy,
     UnitOfRatio,
     UnitOfTemperature,
 )
@@ -41,6 +45,9 @@ from custom_components.ramses_cc.sensor import (
 from ramses_rf.const import (
     SZ_CIRCUIT_MODE,
     SZ_COOLING_DEMAND,
+    SZ_ENERGY_E1,
+    SZ_ENERGY_E2,
+    SZ_ENERGY_E3,
     SZ_FAN_MODE,
     SZ_FAN_RATE,
     SZ_FILTER_REMAINING,
@@ -52,6 +59,8 @@ from ramses_rf.const import (
 )
 from ramses_rf.devices import (
     HgiGateway,
+    HvacCarbonDioxideSensor,
+    HvacEnergyMeter,
     HvacHumiditySensor,
     HvacRemote,
     HvacVentilator,
@@ -1251,3 +1260,66 @@ class TestRamsesFilterSensor:
             sensor._check_filter_due()
 
         assert mock_set.call_args.args[2] is False
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        (SZ_ENERGY_E1, 6612.34),
+        (SZ_ENERGY_E2, 4398.525),
+        (SZ_ENERGY_E3, 4968.88),
+    ],
+)
+def test_energy_meter_sensor(
+    mock_coordinator: MagicMock, key: str, value: float
+) -> None:
+    """Energy counters are exposed as Energy dashboard compatible sensors."""
+    # Arrange
+    meter = MagicMock(spec=HvacEnergyMeter)
+    meter.id = "29:261197"
+    setattr(meter, key, value)
+    desc = next(d for d in SENSOR_DESCRIPTIONS if d.key == key)
+
+    # Act
+    sensor = RamsesSensor(mock_coordinator, meter, desc)
+
+    # Assert
+    assert sensor.native_value == value
+    assert sensor.device_class is SensorDeviceClass.ENERGY
+    assert sensor.state_class is SensorStateClass.TOTAL_INCREASING
+    assert sensor.native_unit_of_measurement == UnitOfEnergy.KILO_WATT_HOUR
+    assert sensor.entity_category is None
+
+
+async def test_energy_sensors_only_created_for_energy_meters(
+    hass: HomeAssistant, mock_coordinator: MagicMock
+) -> None:
+    """Energy sensors are created for an EMR, but not for a CO2 sensor."""
+    # Arrange
+    entry = MagicMock()
+    entry.entry_id = "test_entry_energy"
+    entry.runtime_data = mock_coordinator
+    async_add_entities = MagicMock()
+    meter = MagicMock(spec=HvacEnergyMeter)
+    meter.id = "37:245360"
+    co2 = MagicMock(spec=HvacCarbonDioxideSensor)
+    co2.id = "37:111111"
+    energy_keys = {SZ_ENERGY_E1, SZ_ENERGY_E2, SZ_ENERGY_E3}
+
+    with patch(
+        "custom_components.ramses_cc.sensor.async_get_current_platform"
+    ):
+        await async_setup_entry(hass, entry, async_add_entities)
+    add_devices = mock_coordinator.async_register_platform.call_args[0][1]
+
+    # Act
+    add_devices([meter])
+    add_devices([co2])
+
+    # Assert
+    meter_keys, co2_keys = (
+        {e.entity_description.key for e in call.args[0]}
+        for call in async_add_entities.call_args_list
+    )
+    assert energy_keys <= meter_keys
+    assert not energy_keys & co2_keys
